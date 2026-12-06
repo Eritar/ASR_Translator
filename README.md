@@ -16,7 +16,9 @@ CPU first, with optional GPU offload. No account, no cloud.
 
 ## Install & run
 
-Download the archive for your platform from the latest build, unpack, run:
+Download the archive for your platform from
+[Releases](https://github.com/Eritar/ASR_Translator/releases), unpack and run it.
+"Latest build" is rebuilt on every push to `main`, while `v*` releases stay fixed:
 
 | Platform | Requirements | Run |
 |---|---|---|

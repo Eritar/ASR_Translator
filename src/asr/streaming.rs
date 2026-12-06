@@ -74,7 +74,10 @@ impl Segmenter<'_> {
 const LONG_UTTERANCE_MS: u64 = 30_000;
 
 pub fn run(session: &mut Session, vad: &mut Vad, cfg: &AsrConfig, src: &Batcher, ev: &Sender<AsrEvent>) -> Result<()> {
-    let run_opts = RunOptions { language: Some(cfg.language.clone()), ..Default::default() };
+    // No hint = the model's auto-detect slot. (The stream API rejects the
+    // literal "auto" even though the model card lists it.)
+    let language = (!cfg.language.is_empty() && cfg.language != "auto").then(|| cfg.language.clone());
+    let run_opts = RunOptions { language, ..Default::default() };
     let stream_opts = StreamOptions {
         family: Some(StreamExtension::ParakeetStream(ParakeetStreamOptions { att_context_right: Some(cfg.att_right) })),
         ..Default::default()

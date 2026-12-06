@@ -94,17 +94,46 @@ jobs:
             livecaption-${{ matrix.name }}.zip
           if-no-files-found: error
 
+  # Every push to main replaces the "latest" pre-release with fresh builds;
+  # a v* tag makes a permanent release.
   release:
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
     needs: build
     runs-on: ubuntu-latest
     permissions:
       contents: write
+    concurrency:
+      group: release-${{ github.ref }}
+      cancel-in-progress: true
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
     steps:
       - uses: actions/download-artifact@v4
         with:
           path: artifacts
           merge-multiple: true
-      - uses: softprops/action-gh-release@v2
-        with:
-          files: artifacts/*
+
+      - name: Rolling "latest" pre-release
+        if: github.ref == 'refs/heads/main'
+        run: |
+          short=$(echo "$GITHUB_SHA" | cut -c1-7)
+          gh release delete latest --yes --cleanup-tag || true
+          gh release create latest artifacts/* \
+            --prerelease \
+            --target "$GITHUB_SHA" \
+            --title "Latest build ($short)" \
+            --notes "Automatic build of \`main\` at $GITHUB_SHA ($(date -u +'%Y-%m-%d %H:%M UTC')).
+
+          | Platform | File |
+          |---|---|
+          | Windows 10 (20348+) / 11 x64 | livecaption-windows-x64.zip |
+          | Linux x64 | livecaption-linux-x64.tar.gz |
+          | macOS 14.4+ Apple silicon | livecaption-macos-arm64.zip (right-click → Open the first time) |"
+
+      - name: Versioned release
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          gh release create "$GITHUB_REF_NAME" artifacts/* \
+            --title "LiveCaption $GITHUB_REF_NAME" \
+            --generate-notes
