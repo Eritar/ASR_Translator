@@ -20,6 +20,7 @@ static LIVE: Mutex<Vec<u32>> = Mutex::new(Vec::new());
 /// exiting: destructors don't run when a signal ends the process.
 pub fn install_signal_handler() {
     let r = ctrlc::set_handler(|| {
+        log::warn!("termination signal received (SIGINT/SIGTERM/SIGHUP or Ctrl-C); shutting down");
         kill_all();
         std::process::exit(130);
     });

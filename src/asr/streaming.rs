@@ -12,36 +12,35 @@ use crossbeam_channel::Sender;
 use transcribe_cpp::{ParakeetStreamOptions, RunOptions, Session, StreamExtension, StreamOptions};
 
 use super::vad::Vad;
-use super::{AsrConfig, AsrEvent, Batcher, clean_text, max_chars, sentence_end, soft_split};
+use super::{AsrConfig, AsrEvent, Batcher, SplitPolicy, alnum_count, clean_text, skip_alnum};
 
 const PREROLL: usize = 8_000; // 0.5 s
 
 /// Turns successive stream snapshots of one utterance into captions.
 struct Segmenter<'a> {
     ev: &'a Sender<AsrEvent>,
+    split: SplitPolicy,
     id: u64,
-    /// Byte offset into the utterance's text already emitted as final
-    /// captions.
-    cursor: usize,
+    /// Letters/digits of the utterance's text already emitted as final
+    /// captions. Counting letters rather than bytes keeps this valid even
+    /// if the hypothesis is ever revised (no slicing inside a character).
+    consumed: usize,
     last_partial: String,
 }
 
 impl Segmenter<'_> {
     fn update(&mut self, full: &str, audio_ms: u64) {
-        if full.len() < self.cursor {
-            return; // never happens for an append-only hypothesis
-        }
         loop {
-            let rest = &full[self.cursor..];
-            let cut = sentence_end(rest).or_else(|| {
-                let lim = max_chars(rest);
-                (rest.chars().count() > lim).then(|| soft_split(rest, lim))
-            });
-            let Some(cut) = cut else { break };
-            self.emit_final(rest[..cut].trim(), audio_ms);
-            self.cursor += cut;
+            let rest = skip_alnum(full, self.consumed);
+            let Some(cut) = self.split.split_point(rest) else { break };
+            let head = rest[..cut].trim();
+            if alnum_count(head) == 0 {
+                break;
+            }
+            self.consumed += alnum_count(head);
+            self.emit_final(head, audio_ms);
         }
-        let partial = full[self.cursor..].trim();
+        let partial = skip_alnum(full, self.consumed).trim();
         if !partial.is_empty() && partial != self.last_partial {
             self.last_partial = partial.to_string();
             let _ = self.ev.send(AsrEvent::Partial { id: self.id, text: clean_text(partial), audio_ms });
@@ -49,9 +48,15 @@ impl Segmenter<'_> {
     }
 
     fn finish(&mut self, full: &str, audio_ms: u64) {
-        let rest = full.get(self.cursor..).unwrap_or("").trim().to_string();
-        self.emit_final(&rest, audio_ms);
-        self.cursor = 0;
+        let rest = skip_alnum(full, self.consumed).trim().to_string();
+        // Cut what's left the same way (no need to wait for more text now).
+        let mut rest = rest.as_str();
+        while let Some(cut) = self.split.split_point(rest).filter(|&c| c < rest.len()) {
+            self.emit_final(rest[..cut].trim(), audio_ms);
+            rest = rest[cut..].trim_start();
+        }
+        self.emit_final(rest, audio_ms);
+        self.consumed = 0;
     }
 
     fn emit_final(&mut self, text: &str, audio_ms: u64) {
@@ -64,13 +69,17 @@ impl Segmenter<'_> {
     }
 }
 
+/// A stream that has run this long without a real pause is finalized at
+/// the next short gap, to keep its state bounded.
+const LONG_UTTERANCE_MS: u64 = 30_000;
+
 pub fn run(session: &mut Session, vad: &mut Vad, cfg: &AsrConfig, src: &Batcher, ev: &Sender<AsrEvent>) -> Result<()> {
     let run_opts = RunOptions { language: Some(cfg.language.clone()), ..Default::default() };
     let stream_opts = StreamOptions {
         family: Some(StreamExtension::ParakeetStream(ParakeetStreamOptions { att_context_right: Some(cfg.att_right) })),
         ..Default::default()
     };
-    let mut seg = Segmenter { ev, id: 0, cursor: 0, last_partial: String::new() };
+    let mut seg = Segmenter { ev, split: cfg.split, id: 0, consumed: 0, last_partial: String::new() };
     let mut preroll: VecDeque<f32> = VecDeque::with_capacity(PREROLL * 2);
     let mut audio_ms: u64 = 0;
 
@@ -89,6 +98,7 @@ pub fn run(session: &mut Session, vad: &mut Vad, cfg: &AsrConfig, src: &Batcher,
         }
         // One utterance.
         let mut stream = session.stream(&run_opts, &stream_opts)?;
+        let utt_start = audio_ms;
         let pre: Vec<f32> = preroll.drain(..).collect();
         stream.feed(&pre)?;
         loop {
@@ -105,7 +115,8 @@ pub fn run(session: &mut Session, vad: &mut Vad, cfg: &AsrConfig, src: &Batcher,
                 log::trace!("stream rev {} committed {:?} | tentative {:?}", upd.revision, t.committed, t.tentative);
                 seg.update(&format!("{}{}", t.committed, t.tentative), audio_ms);
             }
-            if v.silence_ms >= cfg.pause_ms {
+            let long = audio_ms - utt_start > LONG_UTTERANCE_MS && v.silence_ms >= 200;
+            if v.silence_ms >= cfg.pause_ms || long {
                 stream.finalize()?;
                 seg.finish(&stream.text().full, audio_ms);
                 break;

@@ -33,7 +33,7 @@ starts take a few seconds.
 * **Windows:** SmartScreen may warn about the unsigned exe. Choose "More info" →
   "Run anyway".
 
-Hover over the overlay for **⚙** (settings) and **✕** (quit), or double-click
+Hover over the overlay for **Settings** and **×** (quit), or double-click
 it. Drag to move it, and use the ◢ corner to resize.
 
 ## How it works
@@ -89,6 +89,7 @@ to use your own llama.cpp build, for example one with CUDA.
 |---|---|
 | Speech lookahead (Nemotron) | 0 / 240 / 480 / 1040 ms of right context. Less lookahead means faster but less accurate captions. Default 240 ms. |
 | Pause that ends a caption | 600 ms by default. Lower values finalize sooner but split sentences more. |
+| Caption splitting | Continuous speech is cut at sentence ends, and long sentences also at commas or semicolons (Captions tab, `--max-chars`, `--no-clause-split`). Shorter captions appear sooner. |
 | Live translation | Translates captions while they're spoken. Turn it off for calmer text that appears about 1 s later. |
 | Translation model | Q4_K_M is about 1.4× faster than Q8_0 on CPU. |
 | GPU | Metal on Mac, Vulkan on Windows/Linux. Each part falls back to CPU if no GPU is usable. |
@@ -103,6 +104,16 @@ cargo build --release --features metal   # macOS
 
 Linux build dependencies: `cmake pkg-config libpulse-dev` (plus `libvulkan-dev glslc`
 for Vulkan). CI builds all three platforms; see `.github/workflows/build.yml`.
+
+## Troubleshooting
+
+* **Logs:** every run writes `livecaption.log` to the cache folder, and the
+  previous run's log is kept as `livecaption.prev.log`. The Audio & speech tab
+  of the settings shows the exact path. If the app closes unexpectedly, that
+  log says whether the window was closed, the process got a termination
+  signal, or something panicked.
+* **macOS:** a hard crash also leaves a report in
+  `~/Library/Logs/DiagnosticReports/livecaption-*.ips`.
 
 ## Known limitations
 

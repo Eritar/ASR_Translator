@@ -145,6 +145,7 @@ fn startup(settings: &Settings, input: Input, caps: &Shared, notify: &Notify, st
         threads: asr_threads,
         gpu: settings.use_gpu,
         pause_ms: settings.pause_ms,
+        split: asr::SplitPolicy { max_chars: settings.max_caption_chars, clauses: settings.split_clauses },
     };
     let mt_cfg = MtConfig {
         model_kind: settings.mt_model,

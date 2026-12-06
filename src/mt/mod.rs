@@ -161,8 +161,16 @@ pub fn spawn(cfg: MtConfig, server: Server, events: Receiver<AsrEvent>, caps: Sh
     std::thread::Builder::new()
         .name("mt".into())
         .spawn(move || {
-            let mut s = Scheduler::new(cfg, server, caps, notify, stop.clone());
-            s.run(&events, &stop);
+            let (caps2, notify2) = (caps.clone(), notify.clone());
+            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                let mut s = Scheduler::new(cfg, server, caps, notify, stop.clone());
+                s.run(&events, &stop);
+            }));
+            if r.is_err() {
+                let msg = format!("translator crashed (details in {})", crate::log_path().display());
+                caps2.lock().error = Some(msg.clone());
+                notify2(Notice::Error(msg));
+            }
         })
         .expect("spawn mt thread")
 }

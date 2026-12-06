@@ -83,6 +83,12 @@ struct Args {
     /// Silence (ms) that ends an utterance.
     #[arg(long)]
     pause_ms: Option<u32>,
+    /// Longest caption in characters before it is cut (default 100).
+    #[arg(long)]
+    max_chars: Option<usize>,
+    /// Only cut at sentence ends, not at commas.
+    #[arg(long)]
+    no_clause_split: bool,
     #[arg(long)]
     asr_threads: Option<i32>,
     #[arg(long)]
@@ -125,6 +131,12 @@ fn apply_args(s: &mut Settings, a: &Args) {
     if let Some(v) = a.pause_ms {
         s.pause_ms = v;
     }
+    if let Some(v) = a.max_chars {
+        s.max_caption_chars = v;
+    }
+    if a.no_clause_split {
+        s.split_clauses = false;
+    }
     if let Some(v) = a.asr_threads {
         s.asr_threads = v;
     }
@@ -143,8 +155,54 @@ fn apply_args(s: &mut Settings, a: &Args) {
     }
 }
 
+/// This run's log file (the previous run's is kept as `livecaption.prev.log`).
+pub fn log_path() -> std::path::PathBuf {
+    models::cache_dir().join("livecaption.log")
+}
+
+/// Log to stderr and to the log file: when started from Finder / Explorer
+/// there is no terminal, and the file is the only trace of what happened.
+struct Tee(Option<std::fs::File>);
+
+impl std::io::Write for Tee {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let _ = std::io::stderr().write_all(buf);
+        if let Some(f) = &mut self.0 {
+            let _ = f.write_all(buf);
+            let _ = f.flush();
+        }
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn init_logging() {
+    let path = log_path();
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let _ = std::fs::rename(&path, path.with_file_name("livecaption.prev.log"));
+    let file = std::fs::File::create(&path).ok();
+    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info"))
+        .target(env_logger::Target::Pipe(Box::new(Tee(file))))
+        .init();
+    log::info!("livecaption {} on {} {}", env!("CARGO_PKG_VERSION"), std::env::consts::OS, std::env::consts::ARCH);
+    let default_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let thread = std::thread::current();
+        log::error!(
+            "PANIC in thread '{}': {info}\n{}",
+            thread.name().unwrap_or("?"),
+            std::backtrace::Backtrace::force_capture()
+        );
+        default_hook(info);
+    }));
+}
+
 fn main() {
-    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
+    init_logging();
     let args = Args::parse();
     mt::install_signal_handler();
     if args.list_sources {
@@ -158,9 +216,10 @@ fn main() {
     if args.headless {
         headless(settings, &args);
     } else if let Err(e) = ui::run(settings, args.wav.clone()) {
-        eprintln!("error: {e:#}");
+        log::error!("ui: {e:#}");
         std::process::exit(1);
     }
+    log::info!("exiting normally");
 }
 
 fn headless(settings: Settings, args: &Args) {

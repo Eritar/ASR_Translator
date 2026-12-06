@@ -17,7 +17,7 @@ use crossbeam_channel::Sender;
 use objc2::AnyThread;
 use objc2::rc::Retained;
 use objc2_core_audio::*;
-use objc2_core_audio_types::{AudioBufferList, AudioStreamBasicDescription, AudioTimeStamp};
+use objc2_core_audio_types::{AudioBuffer, AudioBufferList, AudioStreamBasicDescription, AudioTimeStamp};
 use objc2_core_foundation::{CFDictionary, CFRetained, CFString};
 use objc2_foundation::{NSArray, NSDictionary, NSMutableDictionary, NSNumber, NSString, NSUUID};
 use parking_lot::Mutex;
@@ -203,37 +203,49 @@ unsafe extern "C-unwind" fn io_proc(
     _out_time: NonNull<AudioTimeStamp>,
     client: *mut c_void,
 ) -> i32 {
+    if client.is_null() {
+        return 0;
+    }
+    // A panic must never unwind into Core Audio's realtime thread: that
+    // takes the whole app down. (The panic hook has logged it; this buffer
+    // is just dropped.)
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe { io_proc_body(input, client) }));
+    0
+}
+
+unsafe fn io_proc_body(input: NonNull<AudioBufferList>, client: *mut c_void) {
     let ctx = unsafe { &*(client as *const IoCtx) };
     let list = unsafe { input.as_ref() };
     let n = list.mNumberBuffers as usize;
     if n == 0 {
-        return 0;
+        return;
     }
     let bufs = unsafe { std::slice::from_raw_parts(list.mBuffers.as_ptr(), n) };
-    let (Some(mut scratch), Some(mut sink)) = (ctx.scratch.try_lock(), ctx.sink.try_lock()) else { return 0 };
+    let floats = |b: &AudioBuffer, max: usize| -> &[f32] {
+        if b.mData.is_null() || b.mDataByteSize < 4 {
+            &[]
+        } else {
+            unsafe { std::slice::from_raw_parts(b.mData as *const f32, (b.mDataByteSize as usize / 4).min(max)) }
+        }
+    };
+    let (Some(mut scratch), Some(mut sink)) = (ctx.scratch.try_lock(), ctx.sink.try_lock()) else { return };
     scratch.clear();
     if n == 1 {
         // Interleaved: pass straight through (Sink downmixes).
-        let b = &bufs[0];
-        let s = unsafe { std::slice::from_raw_parts(b.mData as *const f32, b.mDataByteSize as usize / 4) };
-        scratch.extend_from_slice(s);
+        scratch.extend_from_slice(floats(&bufs[0], usize::MAX));
     } else {
         // Planar: interleave the channels.
         let frames = bufs[0].mDataByteSize as usize / 4;
-        let planes: Vec<&[f32]> = bufs
-            .iter()
-            .map(|b| unsafe { std::slice::from_raw_parts(b.mData as *const f32, (b.mDataByteSize as usize / 4).min(frames)) })
-            .collect();
+        let planes: Vec<&[f32]> = bufs.iter().map(|b| floats(b, frames)).collect();
         for i in 0..frames {
             for p in &planes {
                 scratch.push(p.get(i).copied().unwrap_or(0.0));
             }
         }
     }
-    if !sink.push(&scratch) {
+    if !scratch.is_empty() && !sink.push(&scratch) {
         ctx.alive.store(false, Ordering::Relaxed);
     }
-    0
 }
 
 fn default_output_uid() -> Result<String> {

@@ -41,15 +41,23 @@ pub struct AsrConfig {
     pub threads: i32,
     pub gpu: bool,
     pub pause_ms: u32,
+    pub split: SplitPolicy,
 }
 
 pub fn spawn(cfg: AsrConfig, audio: Receiver<Vec<f32>>, ev: Sender<AsrEvent>, stop: Arc<AtomicBool>) -> JoinHandle<()> {
     std::thread::Builder::new()
         .name("asr".into())
         .spawn(move || {
-            if let Err(e) = run(&cfg, &audio, &ev, &stop) {
-                log::error!("asr: {e:#}");
-                let _ = ev.send(AsrEvent::Error(format!("speech engine: {e:#}")));
+            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(&cfg, &audio, &ev, &stop)));
+            match r {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => {
+                    log::error!("asr: {e:#}");
+                    let _ = ev.send(AsrEvent::Error(format!("speech engine: {e:#}")));
+                }
+                Err(_) => {
+                    let _ = ev.send(AsrEvent::Error(format!("speech engine crashed (details in {})", crate::log_path().display())));
+                }
             }
         })
         .expect("spawn asr thread")
@@ -171,9 +179,97 @@ pub(crate) fn sentence_end(s: &str) -> Option<usize> {
     None
 }
 
-/// Caption length limit before a forced split (CJK text is denser).
-pub(crate) fn max_chars(s: &str) -> usize {
-    if s.chars().filter(|&c| is_cjk(c)).count() * 2 > s.chars().count() { 48 } else { 140 }
+/// How captions are cut inside continuous speech (a pause always ends one).
+#[derive(Clone, Copy, Debug)]
+pub struct SplitPolicy {
+    /// Longest caption, in characters, for Latin-like text (CJK gets 40%).
+    pub max_chars: usize,
+    /// Also cut long sentences at commas / semicolons / colons.
+    pub clauses: bool,
+}
+
+impl Default for SplitPolicy {
+    fn default() -> Self {
+        SplitPolicy { max_chars: 100, clauses: true }
+    }
+}
+
+impl SplitPolicy {
+    fn limit(&self, s: &str) -> usize {
+        if is_cjk_text(s) { (self.max_chars * 2 / 5).max(12) } else { self.max_chars.max(20) }
+    }
+
+    /// Byte index where caption text `s` should be cut, if anywhere:
+    /// a sentence end; else (optionally) a clause end once the caption is
+    /// reasonably long; else a forced cut when it exceeds the limit.
+    pub fn split_point(&self, s: &str) -> Option<usize> {
+        if let Some(i) = sentence_end(s) {
+            return Some(i);
+        }
+        let lim = self.limit(s);
+        if self.clauses {
+            if let Some(i) = clause_end(s, lim * 2 / 5) {
+                return Some(i);
+            }
+        }
+        (s.chars().count() > lim).then(|| soft_split(s, lim))
+    }
+}
+
+fn is_cjk_text(s: &str) -> bool {
+    s.chars().filter(|&c| is_cjk(c)).count() * 2 > s.chars().count()
+}
+
+/// Byte index just past the first clause punctuation that has at least
+/// `min_chars` before it and more speech after it.
+fn clause_end(s: &str, min_chars: usize) -> Option<usize> {
+    let mut it = s.char_indices().peekable();
+    let mut count = 0;
+    while let Some((i, c)) = it.next() {
+        count += 1;
+        let end = i + c.len_utf8();
+        let next = it.peek().map(|&(_, n)| n);
+        let hit = match c {
+            '，' | '、' | '；' | '：' => next.is_some(),
+            ',' | ';' | ':' => next.is_some_and(char::is_whitespace) && s[end..].trim_start().chars().next().is_some(),
+            '—' | '–' => next.is_some(),
+            _ => false,
+        };
+        if hit && count >= min_chars {
+            return Some(end);
+        }
+    }
+    None
+}
+
+/// Number of letters/digits in `s`: the unit used to match the same text
+/// across re-decodes, ignoring punctuation and spacing differences.
+pub(crate) fn alnum_count(s: &str) -> usize {
+    s.chars().filter(|c| c.is_alphanumeric()).count()
+}
+
+/// `text` without its first `n` letters/digits (and the punctuation and
+/// spaces that follow them).
+pub(crate) fn skip_alnum(text: &str, n: usize) -> &str {
+    let mut seen = 0;
+    let mut start = 0;
+    if n > 0 {
+        let mut found = false;
+        for (i, c) in text.char_indices() {
+            if c.is_alphanumeric() {
+                seen += 1;
+                if seen == n {
+                    start = i + c.len_utf8();
+                    found = true;
+                    break;
+                }
+            }
+        }
+        if !found {
+            return "";
+        }
+    }
+    text[start..].trim_start_matches(|c: char| c.is_whitespace() || ",.;:!?。，、！？；：…".contains(c))
 }
 
 /// Where to force-split an overlong caption: after the last comma-ish
@@ -181,7 +277,7 @@ pub(crate) fn max_chars(s: &str) -> usize {
 pub(crate) fn soft_split(s: &str, limit: usize) -> usize {
     let cut = s.char_indices().nth(limit).map_or(s.len(), |(i, _)| i);
     let head = &s[..cut];
-    for pats in [&[", ", "，", "、", "; ", "：", ": "][..], &[" "][..]] {
+    for pats in [&[", ", "，", "、", "; ", "；", "：", ": "][..], &[" "][..]] {
         if let Some((i, p)) = pats.iter().filter_map(|p| head.rfind(p).map(|i| (i, *p))).max_by_key(|(i, _)| *i) {
             if i > cut / 3 {
                 return i + p.len();
@@ -208,6 +304,28 @@ mod tests {
     fn cleans_cjk_spaces() {
         assert_eq!(clean_text("自 一 九 八 八 年 以 来 OK 的。 这样"), "自一九八八年以来 OK 的。这样");
         assert_eq!(clean_text("hello world"), "hello world");
+    }
+
+    #[test]
+    fn splits_long_sentences_at_clauses() {
+        let p = SplitPolicy { max_chars: 100, clauses: true };
+        let s = "Of course, it was impossible to connect the dots looking forward when I was in college, but it";
+        assert_eq!(&s[..p.split_point(s).unwrap()], "Of course, it was impossible to connect the dots looking forward when I was in college,");
+        // Too short before the comma: wait.
+        assert_eq!(p.split_point("Of course, it was"), None);
+        // Numbers aren't clauses.
+        assert_eq!(p.split_point("we counted 1,000,000 of them and then some more of them"), None);
+        let off = SplitPolicy { clauses: false, ..p };
+        assert_eq!(off.split_point(s), None);
+        assert_eq!(p.split_point("这是一个很长的句子，我们需要在这里把它分开，然后继续"), Some("这是一个很长的句子，我们需要在这里把它分开，".len()));
+    }
+
+    #[test]
+    fn skips_committed_text() {
+        assert_eq!(skip_alnum("Hello there, world. Next one", 15), "Next one");
+        assert_eq!(skip_alnum("Hello", 0), "Hello");
+        assert_eq!(skip_alnum("Hi", 5), "");
+        assert_eq!(alnum_count("Hello there, world."), 15);
     }
 
     #[test]

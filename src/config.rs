@@ -91,6 +91,20 @@ pub struct Settings {
     /// 0 = automatic.
     pub mt_threads: i32,
     pub show_original: bool,
+    /// Longest caption (characters, Latin text; CJK gets 40%) before it is
+    /// cut even without a sentence end.
+    pub max_caption_chars: usize,
+    /// Cut long sentences at commas / semicolons too.
+    pub split_clauses: bool,
+    /// Font family for captions ("" = built-in).
+    pub caption_font: String,
+    /// Size of the original (source-language) text.
+    pub orig_font_size: f32,
+    pub text_color: [u8; 3],
+    pub orig_color: [u8; 3],
+    pub bg_color: [u8; 3],
+    /// Dark drop shadow behind the text (readable on a clear background).
+    pub text_shadow: bool,
 }
 
 impl Default for Settings {
@@ -112,6 +126,14 @@ impl Default for Settings {
             asr_threads: 0,
             mt_threads: 0,
             show_original: true,
+            max_caption_chars: 100,
+            split_clauses: true,
+            caption_font: String::new(),
+            orig_font_size: 16.0,
+            text_color: [255, 255, 255],
+            orig_color: [190, 190, 190],
+            bg_color: [0, 0, 0],
+            text_shadow: true,
         }
     }
 }
