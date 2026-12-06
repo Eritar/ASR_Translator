@@ -22,7 +22,7 @@ jobs:
             os: windows-latest
             features: vulkan
           - name: macos-arm64
-            os: macos-14
+            os: macos-15 # Apple silicon
             features: metal
     steps:
       - uses: actions/checkout@v4
@@ -37,11 +37,12 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y cmake pkg-config libpulse-dev libvulkan-dev glslc \
+          sudo apt-get install -y cmake pkg-config libpulse-dev libvulkan-dev \
             libxkbcommon-dev libwayland-dev libx11-dev libxcursor-dev libxrandr-dev libxi-dev libgl1-mesa-dev
 
-      - name: Vulkan SDK (Windows)
-        if: runner.os == 'Windows'
+      # Headers + glslc (not packaged for Ubuntu 22.04) for the Vulkan backend.
+      - name: Vulkan SDK
+        if: runner.os != 'macOS'
         uses: jakoch/install-vulkan-sdk-action@v1
         with:
           vulkan_version: latest
